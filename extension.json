@@ -1,8 +1,8 @@
 {
   "id": "stack",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 1,
-  "squadron": ">=0.56.0",
+  "squadron": ">=0.86.0",
   "name": {
     "en": "Stack health",
     "fr": "Santé de la stack"
@@ -16,8 +16,7 @@
   "permissions": {
     "exec": [
       "git",
-      "docker",
-      "id"
+      "docker"
     ],
     "network": [
       "endoflife.date"

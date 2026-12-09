@@ -8,8 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Stack;
 
+const COMPOSER: &str = "composer:2.11.3@sha256:faffbcaa22e8687143d4d26d474105f78a9ab13cd2835e3292b52d2768d75e50";
+const NODE: &str = "node:22.24.0-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070";
+const COMPOSER_AUDIT: &str = r#"mkdir -p /tmp/app && cd /tmp/app && php -r 'foreach (json_decode(stream_get_contents(STDIN), true) as $n => $c) if ($c !== "") file_put_contents($n, $c);' && composer audit --locked --format=json --no-interaction"#;
+const NPM_AUDIT: &str = r#"mkdir -p /tmp/app && cd /tmp/app && node -e 'const fs = require("fs"); for (const [n, c] of Object.entries(JSON.parse(fs.readFileSync(0, "utf8")))) if (c) fs.writeFileSync(n, c)' && npm audit --json --package-lock-only"#;
+const NOT_GIT: &str = "This folder is not a git repository.";
+
 fn en() -> bool {
-    host::state_get("lang").as_deref() == Some("en")
+    host::lang() != "fr"
 }
 
 macro_rules! t {
@@ -42,37 +48,28 @@ fn put<T: Serialize>(key: &str, value: &T) {
     host::state_set(key, serde_json::to_string(value).ok().as_deref());
 }
 
-fn run(program: &str, args: &[&str], dir: Option<&str>) -> Result<squadron_extension_api::Output, String> {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    host::exec(program, &args, dir)
-}
-
 fn git(dir: &str, args: &[&str]) -> String {
-    run("git", args, Some(dir)).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    host::exec("git", &args, Some(dir)).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
 }
 
 fn first_lines(text: &str) -> String {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("Pulling") && !l.contains("Download") && !l.contains("Digest:") && !l.contains("Status:")).take(4).collect::<Vec<_>>().join(" ")
 }
 
-fn docker(root: &str, image: &str, command: &[&str]) -> Result<String, String> {
-    let id = |flag: &str| run("id", &[flag], None).map(|o| o.stdout.trim().to_string()).unwrap_or_default();
-    let user = format!("{}:{}", id("-u"), id("-g"));
-    let mount = format!("{root}:/app:ro");
-    let mut args = vec!["run", "--rm", "-u", &user, "-e", "HOME=/tmp", "-e", "COMPOSER_HOME=/tmp/composer", "-v", &mount, "-w", "/app", image];
-    args.extend_from_slice(command);
-    let out = run("docker", &args, None)?;
+fn docker(image: &str, script: &str, files: &Value) -> Result<String, String> {
+    let args: Vec<String> = ["run", "--rm", "-i", "-u", "65534:65534", "-e", "HOME=/tmp", "-e", "COMPOSER_HOME=/tmp/composer", "--entrypoint", "sh", image, "-c", script].iter().map(|s| s.to_string()).collect();
+    let out = host::exec_input("docker", &args, None, &files.to_string())?;
     Ok(format!("{}\n{}", out.stdout, out.stderr))
 }
 
-// Versions and their end of life, then what Composer and npm know of the locked packages.
 fn scan(folder: &str) -> Result<Report, String> {
     let root = git(folder, &["rev-parse", "--show-toplevel"]).trim().to_string();
     if root.is_empty() {
-        return Err(t!("Ce dossier n’est pas un dépôt git.", "This folder is not a git repository."));
+        return Err(NOT_GIT.into());
     }
     let show = |file: &str| git(&root, &["show", &format!("HEAD:{file}")]);
-    let (lando, composer, lock, nvmrc, package) = (show(".lando.yml"), show("composer.json"), show("composer.lock"), show(".nvmrc"), show("package.json"));
+    let (lando, composer, lock, nvmrc, package, npm_lock) = (show(".lando.yml"), show("composer.json"), show("composer.lock"), show(".nvmrc"), show("package.json"), show("package-lock.json"));
     let mut r = Report { at: now(), ..Default::default() };
     let found = stack::versions(&stack::Files { lando: &lando, composer: &composer, lock: &lock, nvmrc: &nvmrc, package: &package });
     let days = (now() / DAY) as i64;
@@ -83,24 +80,24 @@ fn scan(folder: &str) -> Result<Report, String> {
         r.versions.push(stack::eol(&cycles, product, label, version, &today, &soon));
     }
     if !lock.is_empty() {
-        match docker(&root, "composer:2", &["composer", "audit", "--locked", "--format=json", "--no-interaction"]) {
+        match docker(COMPOSER, COMPOSER_AUDIT, &json!({ "composer.json": composer, "composer.lock": lock })) {
             Ok(out) => match stack::composer_audit(&out, &lock) {
                 Some((pkgs, abandoned)) => {
                     r.composer = Some(pkgs);
                     r.abandoned = abandoned;
                 }
-                None => r.notes.push(t!("composer audit n’a pas pu tourner : {}", "composer audit could not run: {}", first_lines(&out))),
+                None => r.notes.push(format!("composer audit could not run: {}", first_lines(&out))),
             },
-            Err(e) => r.notes.push(t!("composer audit n’a pas pu tourner : {}", "composer audit could not run: {}", e)),
+            Err(e) => r.notes.push(format!("composer audit could not run: {e}")),
         }
     }
-    if !show("package-lock.json").is_empty() {
-        match docker(&root, "node:22", &["npm", "audit", "--json", "--package-lock-only"]) {
+    if !npm_lock.is_empty() {
+        match docker(NODE, NPM_AUDIT, &json!({ "package.json": package, "package-lock.json": npm_lock })) {
             Ok(out) => match stack::npm_audit(&out) {
                 Some(n) => r.npm = Some(n),
-                None => r.notes.push(t!("npm audit n’a pas pu tourner : {}", "npm audit could not run: {}", first_lines(&out))),
+                None => r.notes.push(format!("npm audit could not run: {}", first_lines(&out))),
             },
-            Err(e) => r.notes.push(t!("npm audit n’a pas pu tourner : {}", "npm audit could not run: {}", e)),
+            Err(e) => r.notes.push(format!("npm audit could not run: {e}")),
         }
     }
     Ok(r)
@@ -113,7 +110,6 @@ fn ids(r: &Report) -> Vec<String> {
     out
 }
 
-// Remembers each project's last report; a later scan notifies only what is new.
 fn scan_and_save(folder: &str, notify: bool) -> Result<Report, String> {
     let report = scan(folder)?;
     let key = format!("scan:{folder}");
@@ -122,7 +118,9 @@ fn scan_and_save(folder: &str, notify: bool) -> Result<Report, String> {
     folders.retain(|f| f != folder);
     folders.push(folder.to_string());
     while folders.len() > 20 {
-        host::state_set(&format!("scan:{}", folders.remove(0)), None);
+        let gone = folders.remove(0);
+        host::state_set(&format!("scan:{gone}"), None);
+        host::state_set(&format!("unread:{gone}"), None);
     }
     put("folders", &folders);
     put(&key, &report);
@@ -131,10 +129,10 @@ fn scan_and_save(folder: &str, notify: bool) -> Result<Report, String> {
         let fresh = ids(&report).into_iter().filter(|i| !old.contains(i)).count();
         if fresh > 0 {
             let name = folder.rsplit('/').next().unwrap_or(folder);
-            host::notify(&t!("Santé de la stack · {}", "Stack health · {}", name), &t!("{} nouvelle(s) alerte(s) : failles ou fin de vie.", "{} new alert(s): vulnerabilities or end of life.", fresh));
-            let unread: u64 = get::<u64>("unread") + fresh as u64;
-            put("unread", &unread);
-            host::set_badge("stack", Some(&unread.to_string()));
+            host::notify(&t!("Santé de la stack · {}", "Stack health · {}", name), &if fresh > 1 { t!("{} nouvelles alertes\u{a0}: failles ou fin de vie.", "{} new alerts: vulnerabilities or end of life.", fresh) } else { t!("Une nouvelle alerte\u{a0}: faille ou fin de vie.", "One new alert: a vulnerability or an end of life.") });
+            let unread: u64 = get::<u64>(&format!("unread:{folder}")) + fresh as u64;
+            put(&format!("unread:{folder}"), &unread);
+            host::set_project_badge("stack", folder, Some(&unread.to_string()));
         }
     }
     Ok(report)
@@ -151,32 +149,46 @@ fn tick() {
     }
 }
 
+fn select(r: &Report, only: &[String]) -> Report {
+    let has = |key: String| only.contains(&key);
+    Report {
+        versions: r.versions.iter().filter(|v| has(format!("v:{}", v.product))).cloned().collect(),
+        composer: r.composer.as_ref().map(|p| p.iter().filter(|p| has(format!("c:{}", p.name))).cloned().collect()),
+        abandoned: r.abandoned.iter().filter(|(n, _)| has(format!("a:{n}"))).cloned().collect(),
+        npm: r.npm.as_ref().map(|n| Npm { counts: vec![], packages: n.packages.iter().filter(|p| has(format!("n:{}", p.name))).cloned().collect() }),
+        ..r.clone()
+    }
+}
+
 fn fix_text(r: &Report) -> String {
-    let mut parts = vec![t!(
-        "Mets à jour ce qui suit pour corriger les failles connues et sortir des versions en fin de vie, en restant sur les mêmes versions majeures quand c’est possible. Vérifie ensuite que le projet fonctionne : tests, cache, build.",
-        "Update what follows to fix the known vulnerabilities and leave the versions that reached their end of life, keeping the same major versions when possible. Then check that the project works: tests, cache, build."
-    )];
-    let pkgs = r.composer.as_ref().filter(|p| !p.is_empty());
-    if let Some(pkgs) = pkgs {
+    let mut parts = vec!["Update what follows to fix the known vulnerabilities and leave the versions at or near their end of life, keeping the same major versions when possible. Then check that the project works: tests, cache, build.".to_string()];
+    if let Some(pkgs) = r.composer.as_ref().filter(|p| !p.is_empty()) {
         let lines: Vec<String> = pkgs
             .iter()
             .map(|p| {
                 let a: Vec<String> = p.advisories.iter().map(|a| [a.title.clone(), a.cve.clone(), a.severity.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")).collect();
-                format!("- {} {} : {}", p.name, p.version, a.join(" ; "))
+                format!("- {} {}: {}", p.name, p.version, a.join("; "))
             })
             .collect();
-        parts.push(format!("composer audit :\n{}", lines.join("\n")));
+        parts.push(format!("composer audit:\n{}", lines.join("\n")));
     }
-    if let Some(n) = r.npm.as_ref().filter(|n| n.counts.iter().any(|(_, c)| *c > 0)) {
+    if !r.abandoned.is_empty() {
+        let names: Vec<String> = r.abandoned.iter().map(|(n, by)| if by.is_empty() { format!("{n} (no replacement named)") } else { format!("{n} (use {by})") }).collect();
+        parts.push(format!("Abandoned Composer packages to replace: {}.", names.join(", ")));
+    }
+    if let Some(n) = r.npm.as_ref().filter(|n| !n.packages.is_empty()) {
         let counts: Vec<String> = n.counts.iter().filter(|(_, c)| *c > 0).map(|(k, c)| format!("{c} {k}")).collect();
-        let names: Vec<String> = n.packages.iter().filter(|p| p.direct).map(|p| format!("{} ({})", p.name, p.severity)).collect();
-        parts.push(format!("npm audit : {}.{}", counts.join(", "), if names.is_empty() { String::new() } else { t!(" Dépendances directes : {}.", " Direct dependencies: {}.", names.join(", ")) }));
+        let names: Vec<String> = n.packages.iter().map(|p| format!("{} ({}, {})", p.name, p.severity, if p.direct { "direct" } else { "transitive" })).collect();
+        parts.push(format!("npm audit: {}{}.", if counts.is_empty() { String::new() } else { format!("{}. ", counts.join(", ")) }, names.join(", ")));
     }
-    let old: Vec<String> = r.versions.iter().filter(|v| v.status == "eol" || v.status == "soon").map(|v| t!("{} {} (fin de vie le {})", "{} {} (end of life {})", v.label, v.version, if v.eol.is_empty() { "?".into() } else { v.eol.clone() })).collect();
+    let old: Vec<String> = r.versions.iter().filter(|v| v.status == "eol" || v.status == "soon").map(|v| format!("{} {} (end of life {})", v.label, v.version, if v.eol.is_empty() { "unknown" } else { &v.eol })).collect();
     if !old.is_empty() {
-        parts.push(t!("Versions en fin de vie ou bientôt : {}.", "Versions at or near their end of life: {}.", old.join(", ")));
+        parts.push(format!("Versions at or near their end of life: {}.", old.join(", ")));
     }
-    parts.join("\n\n").replace(" :", "\u{a0}:")
+    if !r.notes.is_empty() {
+        parts.push(format!("Not checked: {}", r.notes.join(" ")));
+    }
+    parts.join("\n\n")
 }
 
 fn post(message: Value) {
@@ -186,18 +198,20 @@ fn post(message: Value) {
 fn answer(kind: &str, agent: &Agent, m: &Value) -> Result<Value, String> {
     Ok(match kind {
         "ready" => {
-            if let Some(lang) = m["lang"].as_str() {
-                host::state_set("lang", Some(if lang.starts_with("fr") { "fr" } else { "en" }));
-            }
-            put("unread", &0u64);
-            host::set_badge("stack", None);
+            put(&format!("unread:{}", agent.project), &0u64);
+            host::set_project_badge("stack", &agent.project, None);
             let report: Option<Report> = host::state_get(&format!("scan:{}", agent.project)).and_then(|s| serde_json::from_str(&s).ok());
             json!({ "type": "report", "report": report })
         }
-        "scan" => json!({ "type": "report", "report": scan_and_save(&agent.project, false)? }),
+        "scan" => {
+            let report = scan_and_save(&agent.project, false).map_err(|e| if e == NOT_GIT { t!("Ce dossier n’est pas un dépôt git.", "This folder is not a git repository.") } else { e })?;
+            json!({ "type": "report", "report": report })
+        }
         "fix" => {
             let report: Report = get(&format!("scan:{}", agent.project));
-            let draft = json!({ "name": t!("Mise à jour de sécurité", "Security update"), "text": fix_text(&report), "goal": t!("composer audit et npm audit ne signalent plus de faille, et le projet fonctionne.", "composer audit and npm audit report no vulnerability, and the project works.") });
+            let only: Vec<String> = m["only"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+            let report = if only.is_empty() { Report { abandoned: vec![], ..report } } else { select(&report, &only) };
+            let draft = json!({ "name": t!("Mise à jour de sécurité", "Security update"), "text": fix_text(&report), "goal": "The listed updates are done and the project works." });
             host::open_new_agent(&agent.id, &draft.to_string());
             json!({ "type": "opened" })
         }
@@ -208,7 +222,10 @@ fn answer(kind: &str, agent: &Agent, m: &Value) -> Result<Value, String> {
 impl Extension for Stack {
     fn on_event(name: String, agent: Option<Agent>, data: String) {
         match name.as_str() {
-            "started" => host::set_timer(120),
+            "started" => {
+                host::set_badge("stack", None);
+                host::set_timer(120);
+            }
             "timer" => tick(),
             "panel.message" => {
                 let data: Value = serde_json::from_str(&data).unwrap_or_default();
@@ -228,14 +245,54 @@ impl Extension for Stack {
         if name != "report" {
             return Err(format!("Unknown tool {name}."));
         }
-        let lang = host::state_get("lang");
-        host::state_set("lang", Some("en"));
-        let report = scan_and_save(&agent.project, false);
-        let text = report.as_ref().map(fix_text);
-        let versions = report.as_ref().map(|r| r.versions.iter().map(|v| format!("{} {}: {}{}", v.label, v.version, v.status, if v.eol.is_empty() { String::new() } else { format!(" (end of life {})", v.eol) })).collect::<Vec<_>>().join("\n"));
-        host::state_set("lang", lang.as_deref());
-        Ok(format!("Versions:\n{}\n\n{}", versions?, text?))
+        let report = scan_and_save(&agent.project, false)?;
+        let versions: Vec<String> = report.versions.iter().map(|v| format!("{} {}: {}{}", v.label, v.version, v.status, if v.eol.is_empty() { String::new() } else { format!(" (end of life {})", v.eol) })).collect();
+        Ok(format!("Versions:\n{}\n\n{}", versions.join("\n"), fix_text(&report)))
     }
 }
 
 squadron_extension!(Stack);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stack::{Advisory, NpmPkg};
+
+    fn report() -> Report {
+        Report {
+            at: 1,
+            versions: vec![
+                Version { product: "php".into(), label: "PHP".into(), version: "8.1".into(), cycle: "8.1".into(), eol: "2025-12-31".into(), status: "eol".into(), ..Default::default() },
+                Version { product: "symfony".into(), label: "Symfony".into(), version: "6.4.12".into(), status: "ok".into(), ..Default::default() },
+            ],
+            composer: Some(vec![
+                Pkg { name: "twig/twig".into(), version: "v3.8.0".into(), advisories: vec![Advisory { id: "PKSA-1".into(), title: "Sandbox bypass".into(), severity: "high".into(), ..Default::default() }] },
+                Pkg { name: "league/commonmark".into(), version: "2.4.1".into(), advisories: vec![] },
+            ]),
+            abandoned: vec![("swiftmailer/swiftmailer".into(), "symfony/mailer".into())],
+            npm: Some(Npm { counts: vec![("high".into(), 2)], packages: vec![NpmPkg { name: "axios".into(), severity: "high".into(), direct: true, fix: true }, NpmPkg { name: "ws".into(), severity: "high".into(), direct: false, fix: true }] }),
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn select_keeps_only_the_picked_lines() {
+        let r = select(&report(), &["v:php".into(), "c:twig/twig".into(), "n:ws".into(), "a:swiftmailer/swiftmailer".into()]);
+        assert_eq!(r.versions.len(), 1);
+        assert_eq!(r.composer.unwrap().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["twig/twig"]);
+        assert_eq!(r.npm.unwrap().packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["ws"]);
+        assert_eq!(r.abandoned.len(), 1);
+    }
+
+    #[test]
+    fn fix_text_lists_what_was_picked() {
+        let text = fix_text(&select(&report(), &["n:axios".into(), "a:swiftmailer/swiftmailer".into()]));
+        assert!(text.contains("npm audit: axios (high, direct)."));
+        assert!(text.contains("swiftmailer/swiftmailer (use symfony/mailer)"));
+        assert!(!text.contains("twig") && !text.contains("PHP"));
+        let all = fix_text(&Report { abandoned: vec![], ..report() });
+        assert!(all.contains("- twig/twig v3.8.0: Sandbox bypass, high"));
+        assert!(all.contains("PHP 8.1 (end of life 2025-12-31)") && !all.contains("Symfony"));
+        assert!(all.contains("npm audit: 2 high. axios") && !all.contains("Abandoned"));
+    }
+}

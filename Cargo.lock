@@ -173,8 +173,8 @@ dependencies = [
 
 [[package]]
 name = "squadron_extension_api"
-version = "1.15.0"
-source = "git+https://github.com/Jgrasp/squadron-extensions#f9271ab4f6e2979368633a1be6960fb276efec62"
+version = "1.31.0"
+source = "git+https://github.com/akki-team/squadron#4d15e35c9540ac2b00968974a3d4ab8912c9ab37"
 dependencies = [
  "serde",
  "serde_json",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "stack"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
