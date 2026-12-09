@@ -46,7 +46,6 @@ fn s(v: &Value) -> String {
     v.as_str().map(String::from).unwrap_or_default()
 }
 
-// "v6.4.12", "^8.2 || ^8.3", "mariadb:10.6" → "6.4", "8.2", "10.6".
 pub fn cycle(text: &str, parts: usize) -> Option<String> {
     let start = text.find(|c: char| c.is_ascii_digit())?;
     let v: String = text[start..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
@@ -74,7 +73,6 @@ pub struct Files<'a> {
     pub package: &'a str,
 }
 
-// The pieces of the stack endoflife.date tracks, and the version this project runs.
 pub fn versions(f: &Files) -> Vec<(&'static str, &'static str, String)> {
     let composer: Value = serde_json::from_str(f.composer).unwrap_or_default();
     let lock: Value = serde_json::from_str(f.lock).unwrap_or_default();
@@ -113,7 +111,6 @@ pub fn versions(f: &Files) -> Vec<(&'static str, &'static str, String)> {
     out
 }
 
-// `today` and dates as YYYY-MM-DD; "soon" is within 180 days.
 pub fn eol(cycles: &Value, product: &str, label: &str, version: &str, today: &str, soon: &str) -> Version {
     let parts = if product == "nodejs" { 1 } else { 2 };
     let wanted = cycle(version, parts).unwrap_or_default();
@@ -134,9 +131,13 @@ pub fn eol(cycles: &Value, product: &str, label: &str, version: &str, today: &st
     v
 }
 
-pub fn composer_audit(out: &str, lock: &str) -> Option<(Vec<Pkg>, Vec<(String, String)>)> {
+fn first_json(out: &str) -> Option<Value> {
     let at = out.find('{')?;
-    let v: Value = serde_json::from_str(&out[at..]).ok()?;
+    serde_json::Deserializer::from_str(&out[at..]).into_iter::<Value>().next()?.ok()
+}
+
+pub fn composer_audit(out: &str, lock: &str) -> Option<(Vec<Pkg>, Vec<(String, String)>)> {
+    let v = first_json(out)?;
     let lock: Value = serde_json::from_str(lock).unwrap_or_default();
     let mut pkgs: Vec<Pkg> = v["advisories"]
         .as_object()
@@ -171,8 +172,7 @@ pub fn rank(severity: &str) -> u8 {
 }
 
 pub fn npm_audit(out: &str) -> Option<Npm> {
-    let at = out.find('{')?;
-    let v: Value = serde_json::from_str(&out[at..]).ok()?;
+    let v = first_json(out)?;
     let meta = v["metadata"]["vulnerabilities"].as_object()?;
     let counts = ["critical", "high", "moderate", "low"].iter().map(|k| (k.to_string(), meta.get(*k).and_then(Value::as_u64).unwrap_or(0))).collect();
     let mut packages: Vec<NpmPkg> = v["vulnerabilities"]
@@ -184,7 +184,6 @@ pub fn npm_audit(out: &str) -> Option<Npm> {
     Some(Npm { counts, packages })
 }
 
-// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
 pub fn date(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -241,6 +240,8 @@ mod tests {
         assert_eq!(pkgs[1].advisories[0].cve, "");
         assert_eq!(abandoned, [("doctrine/annotations".to_string(), String::new()), ("x/y".to_string(), "z/w".to_string())]);
         assert!(composer_audit("Could not open composer.lock", "").is_none());
+        let pulled = format!("{out}\nUnable to find image 'composer:2.11.3' locally\n2.11.3: Pulling from library/composer\nStatus: Downloaded newer image");
+        assert_eq!(composer_audit(&pulled, "").unwrap().0.len(), 2);
     }
 
     #[test]
