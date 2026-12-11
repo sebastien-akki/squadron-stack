@@ -1,3 +1,7 @@
+## 0.2.1 · 2026-12-11
+
+- Maintenance: no change in use.
+
 ## 0.2.0 · 2026-12-09
 
 - Redesigned panel: a card counts what needs you, and the findings are grouped into Needs you, Coming up, Can wait and Fine, each line explained in the detail with its advisory, npmjs.com or endoflife.date link.

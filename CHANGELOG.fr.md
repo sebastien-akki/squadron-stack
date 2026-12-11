@@ -1,3 +1,7 @@
+## 0.2.1 · 2026-12-11
+
+- Maintenance : aucun changement à l’usage.
+
 ## 0.2.0 · 2026-12-09
 
 - Panneau repensé : une carte compte ce qui vous attend, et les constats sont rangés en À traiter, Bientôt, Peut attendre et OK, chaque ligne expliquée dans le détail avec son lien vers l’avis, npmjs.com ou endoflife.date.
