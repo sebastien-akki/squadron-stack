@@ -1,13 +1,13 @@
 [package]
 name = "stack"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-squadron_extension_api = { git = "https://github.com/akki-team/squadron" }
+squadron_extension_api = { git = "https://github.com/akki-team/squadron-extensions", rev = "2d10a0f9ab501ca6ab3331bd5e4a5eec23efe410" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
